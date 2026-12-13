@@ -141,9 +141,18 @@ class Cap:
         self.s = requests.Session(); self.t_login = 0; self.cache = {}
 
     def login(self):
-        r = self.s.post(CAP_HOST + "/api/v1/session", timeout=30, headers={"X-CAP-API-KEY": CAP_KEY},
-                        json={"identifier": CAP_EMAIL, "password": CAP_PASS, "encryptedPassword": False})
-        if r.status_code != 200: raise RuntimeError(f"login failed {r.status_code}: {r.text[:200]}")
+        global CAP_HOST
+        errs = []
+        for host in [CAP_HOST] + [h for h in ("https://demo-api-capital.backend-capital.com", "https://api-capital.backend-capital.com") if h != CAP_HOST]:
+            r = self.s.post(host + "/api/v1/session", timeout=30, headers={"X-CAP-API-KEY": CAP_KEY},
+                            json={"identifier": CAP_EMAIL, "password": CAP_PASS, "encryptedPassword": False})
+            if r.status_code == 200:
+                if host != CAP_HOST: print("logged in via", host, flush=True)
+                CAP_HOST = host; break
+            errs.append(f"{'demo' if 'demo' in host else 'live'} {r.status_code}: {r.text[:200]}")
+            print("LOGIN ERROR", errs[-1], flush=True)
+        else:
+            raise RuntimeError("login failed — " + " | ".join(errs))
         self.s.headers.update({"CST": r.headers["CST"], "X-SECURITY-TOKEN": r.headers["X-SECURITY-TOKEN"]})
         self.t_login = time.time()
 
@@ -218,9 +227,11 @@ def save_state(st):
 
 def tg(method, **params):
     try:
-        return requests.post(f"https://api.telegram.org/bot{TG}/{method}", json=params, timeout=30).json()
+        j = requests.post(f"https://api.telegram.org/bot{TG}/{method}", json=params, timeout=30).json()
+        if not j.get("ok"): print("TELEGRAM ERROR:", j, flush=True)
+        return j
     except Exception as e:
-        print("tg error", e); return {}
+        print("tg error", e, flush=True); return {}
 
 
 def send(st, text):
@@ -315,6 +326,9 @@ EPIC = {}
 def main():
     assert TG and CHAT_ID and CAP_EMAIL and CAP_KEY and CAP_PASS, "Потрібні змінні BOT_TOKEN, CHAT_ID, CAP_EMAIL, CAP_API_KEY, CAP_PASSWORD"
     st = load_state(); last_bar = 0
+    print(f"config: BOT_TOKEN={'set' if TG else 'EMPTY'} CHAT_ID={CHAT_ID!r} CAP_EMAIL={CAP_EMAIL!r} "
+          f"CAP_API_KEY={len(CAP_KEY)} chars CAP_PASSWORD={len(CAP_PASS)} chars", flush=True)
+    me = tg("getMe"); print("telegram bot:", (me.get("result") or {}).get("username"), flush=True)
     try:
         CAP.login()
     except Exception as e:
