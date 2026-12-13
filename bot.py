@@ -1,0 +1,339 @@
+"""SMC signal bot — система A + фільтр об'єму.
+
+H4 наратив -> H4 FVG -> тест -> свіп фітілем на H1 -> BOS M5 -> вхід по ринку,
+стоп за маніпуляцію M5, тейк 1:4. Без п'ятниць. Об'єм руху свіп->BOS < 1.83x середнього.
+Інструменти: EURUSD, GBPUSD, GER40, NAS100, AUDUSD, JP225 (котирування Capital.com, демо API).
+
+Працює поруч із сервером FreeChart і пише від імені того самого бота, але НЕ читає повідомлення
+(getUpdates лишається за сервером FreeChart, тож конфлікту немає). Сигнали йдуть лише в один особистий чат.
+
+Змінні середовища:
+  BOT_TOKEN       - токен бота FreeChart (той самий, що в сервісі freechart-server)
+  CHAT_ID         - твій Telegram ID (дізнатися: @userinfobot); сигнали йдуть тільки сюди
+  CAP_EMAIL       - email акаунта Capital.com
+  CAP_API_KEY     - API-ключ (Settings -> API integrations)
+  CAP_PASSWORD    - пароль, який ти задав для цього ключа
+  CAP_ENV         - demo (за замовчуванням) або live
+  STATE_DIR       - необов'язково: папка для state.json (напр. /data, якщо підключено Volume)
+  FREECHART_URL, SIGNAL_KEY - необов'язково, на майбутнє: тоді сигнали ще й ідуть на графік FreeChart
+"""
+import json, os, time, traceback
+from datetime import datetime, timezone
+import numpy as np, requests
+
+# ---------------------------------------------------------------- settings
+INSTR = {  # Capital.com epic: (display, spread used in backtest, price digits, pip size)
+    "EURUSD": ("EURUSD", 0.00010, 5, 0.0001),
+    "GBPUSD": ("GBPUSD", 0.00015, 5, 0.0001),
+    "AUDUSD": ("AUDUSD", 0.00012, 5, 0.0001),
+    "DE40": ("GER40", 1.5, 1, 1.0),
+    "US100": ("NAS100", 1.5, 1, 1.0),
+    "J225": ("JP225", 10.0, 0, 1.0),
+}
+SEARCH = {"GER40": "Germany 40", "NAS100": "US Tech 100", "JP225": "Japan 225"}   # fallback search terms
+RR = 4.0
+VLEG_MAX = 1.83
+SIGNAL_MAX_AGE = 15 * 60          # don't send setups older than this (s)
+TG = os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
+CHAT_ID = os.environ.get("CHAT_ID", "").strip()
+FREECHART_URL = os.environ.get("FREECHART_URL", "").rstrip("/")
+SIGNAL_KEY = os.environ.get("SIGNAL_KEY", "")
+FC_SYM = {"EURUSD": "EUR/USD", "GBPUSD": "GBP/USD", "AUDUSD": "AUD/USD", "GER40": "GER40", "NAS100": "NAS100", "JP225": "JP225"}
+CAP_EMAIL = os.environ.get("CAP_EMAIL", "").strip()
+CAP_KEY = os.environ.get("CAP_API_KEY", "").strip()
+CAP_PASS = os.environ.get("CAP_PASSWORD", "")
+CAP_HOST = "https://api-capital.backend-capital.com" if os.environ.get("CAP_ENV", "demo") == "live" else "https://demo-api-capital.backend-capital.com"
+STATE = os.path.join(os.environ.get("STATE_DIR", "."), "state.json")
+
+
+# ---------------------------------------------------------------- strategy (same code path as the backtest)
+def fractals(h, l, n=2):
+    N = len(h); sh = np.zeros(N, bool); sl = np.zeros(N, bool)
+    for i in range(n, N - n):
+        if h[i] == h[i - n:i + n + 1].max() and h[i] > h[i - n:i].max(): sh[i] = True
+        if l[i] == l[i - n:i + n + 1].min() and l[i] < l[i - n:i].min(): sl[i] = True
+    return sh, sl
+
+
+def narrative(h4):
+    h, l, c = h4["high"], h4["low"], h4["close"]
+    sh, sl = fractals(h, l)
+    nar = np.zeros(len(c), int); cur = 0; lsh = lsl = None
+    for k in range(len(c)):
+        if k >= 2 and sh[k - 2]: lsh = h[k - 2]
+        if k >= 2 and sl[k - 2]: lsl = l[k - 2]
+        if lsh is not None and c[k] > lsh: cur = 1; lsh = None
+        elif lsl is not None and c[k] < lsl: cur = -1; lsl = None
+        nar[k] = cur
+    return nar
+
+
+def find_setups(m5, h1, h4, spread, since=0):
+    """m5/h1/h4: dict of numpy arrays t(open time, s), open, high, low, close, volume — complete candles only.
+    Returns setups whose entry time >= since."""
+    nar = narrative(h4); h4t = h4["t"]; h4c = h4t + 14400
+    nar_at = lambda tc: nar[np.searchsorted(h4c, tc, side="right") - 1] if np.searchsorted(h4c, tc, side="right") > 0 else 0
+    T1, T5 = h1["t"], m5["t"]
+    f1 = fractals(h1["high"], h1["low"]); f5 = fractals(m5["high"], m5["low"])
+    out = []
+    for k in range(2, len(h4t)):
+        t_form = h4t[k] + 14400
+        if t_form < since - 12 * 86400: continue
+        for d in (1, -1):
+            if nar_at(t_form) != d: continue
+            if d == 1:
+                if not h4["low"][k] > h4["high"][k - 2]: continue
+                top, bot = h4["low"][k], h4["high"][k - 2]
+            else:
+                if not h4["high"][k] < h4["low"][k - 2]: continue
+                top, bot = -h4["high"][k], -h4["low"][k - 2]
+            L = h1["low"] if d == 1 else -h1["high"]; C = h1["close"] if d == 1 else -h1["close"]
+            swl = f1[1] if d == 1 else f1[0]
+            i = np.searchsorted(T1, t_form); i0 = None
+            for x in range(i, min(i + 120, len(L))):
+                if L[x] <= top: i0 = x; break
+            if i0 is None: continue
+
+            def invalid(x):
+                tc = T1[x] + 3600
+                return (tc % 14400 == 0 and C[x] < bot) or nar_at(tc) == -d
+            j = None; bad = False
+            for x in range(i0, min(i0 + 48, len(L) - 2)):
+                if invalid(x): bad = True; break
+                if swl[x] and L[x] <= top: j = x; break
+            if bad or j is None: continue
+            test_low = L[j]; m = None
+            for x in range(j + 3, min(j + 51, len(L))):
+                if L[x] < test_low:
+                    m = x if C[x] > test_low else None; break
+                if invalid(x): break
+            if m is None: continue
+            ts = T1[m]
+            l5 = m5["low"] if d == 1 else -m5["high"]; h5 = m5["high"] if d == 1 else -m5["low"]
+            c5 = m5["close"] if d == 1 else -m5["close"]; sh5 = f5[0] if d == 1 else f5[1]
+            a = np.searchsorted(T5, ts)
+            if a >= len(l5): continue
+            s = a + int(np.argmin(l5[a:a + 12]))
+            refs = [y for y in range(max(0, s - 600), s) if sh5[y] and y + 2 <= s]
+            if not refs: continue
+            ref = h5[refs[-1]]; man = l5[s]; start = np.searchsorted(T5, ts + 3600); y_bos = None
+            for y in range(s + 1, min(s + 289, len(c5))):
+                man = min(man, l5[y])
+                if y >= start and c5[y] > ref: y_bos = y; break
+            if y_bos is None: continue
+            t_order = int(T5[y_bos] + 300)
+            if t_order < since: continue
+            entry = c5[y_bos] + spread; sl = man - spread; risk = entry - sl
+            if risk <= 2 * spread: continue
+            pre = m5["volume"][max(0, s - 60):s].mean(); leg = m5["volume"][s:y_bos + 1].mean()
+            v_leg = leg / pre if pre > 0 else np.inf
+            wd = datetime.fromtimestamp(t_order, timezone.utc).weekday()
+            out.append(dict(d=d, t=t_order, entry=float(entry * d), sl=float(sl * d), tp=float((entry + RR * risk) * d),
+                            fvg=(float(bot * d), float(top * d)), fvg_t=int(h4t[k]), test_t=int(T1[j]), sweep_t=int(ts),
+                            ref=float(ref * d), v_leg=float(v_leg), friday=wd == 4,
+                            ok=(wd != 4 and v_leg < VLEG_MAX)))
+    return out
+
+
+# ---------------------------------------------------------------- data (Capital.com REST)
+class Cap:
+    def __init__(self):
+        self.s = requests.Session(); self.t_login = 0; self.cache = {}
+
+    def login(self):
+        r = self.s.post(CAP_HOST + "/api/v1/session", timeout=30, headers={"X-CAP-API-KEY": CAP_KEY},
+                        json={"identifier": CAP_EMAIL, "password": CAP_PASS, "encryptedPassword": False})
+        if r.status_code != 200: raise RuntimeError(f"login failed {r.status_code}: {r.text[:200]}")
+        self.s.headers.update({"CST": r.headers["CST"], "X-SECURITY-TOKEN": r.headers["X-SECURITY-TOKEN"]})
+        self.t_login = time.time()
+
+    def get(self, path, params=None):
+        if time.time() - self.t_login > 8 * 60: self.login()          # session dies after 10 min idle
+        for attempt in range(3):
+            r = self.s.get(CAP_HOST + path, params=params, timeout=30)
+            if r.status_code == 401: self.login(); continue
+            if r.status_code == 429: time.sleep(2); continue
+            if r.status_code == 404: return None
+            r.raise_for_status(); time.sleep(0.15); return r.json()
+        raise RuntimeError(f"GET {path} failed")
+
+    def resolve(self, epic, sym):
+        if self.get(f"/api/v1/markets/{epic}") is not None: return epic
+        j = self.get("/api/v1/markets", {"searchTerm": SEARCH.get(sym, sym)}) or {}
+        mk = j.get("markets") or []
+        if not mk: raise RuntimeError(f"market not found: {sym}")
+        print("epic", sym, "->", mk[0]["epic"], mk[0].get("instrumentName"), flush=True)
+        return mk[0]["epic"]
+
+    def _fetch(self, epic, res, frm, to):
+        j = self.get(f"/api/v1/prices/{epic}", {"resolution": res, "max": 1000,
+                     "from": datetime.fromtimestamp(frm, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
+                     "to": datetime.fromtimestamp(to, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")}) or {}
+        out = {}
+        mid = lambda p: (float(p["bid"]) + float(p["ask"])) / 2 if p.get("ask") is not None else float(p["bid"])
+        for p in j.get("prices", []):
+            t = int(datetime.strptime(p["snapshotTimeUTC"][:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+            out[t] = (mid(p["openPrice"]), mid(p["highPrice"]), mid(p["lowPrice"]), mid(p["closePrice"]), float(p.get("lastTradedVolume") or 0))
+        return out
+
+    def bars(self, epic, res, sec, days):
+        """cached candles; first call loads `days` of history in 1000-bar windows, later calls only the tail"""
+        key = (epic, res); now = int(time.time()); c = self.cache.setdefault(key, {})
+        start = (max(c) - 6 * sec) if c else now - days * 86400
+        t = start
+        while t < now:
+            c.update(self._fetch(epic, res, t, min(now, t + 999 * sec))); t += 999 * sec
+        for k in [k for k in c if k < now - days * 86400]: del c[k]
+        ts = sorted(k for k in c if k + sec <= now)                    # complete candles only
+        a = np.array([c[k] for k in ts]) if ts else np.zeros((0, 5))
+        return dict(t=np.array(ts, dtype=np.int64), open=a[:, 0], high=a[:, 1], low=a[:, 2], close=a[:, 3], volume=a[:, 4])
+
+
+def h4_from_h1(h1):
+    """build UTC-aligned H4 (00,04,08...) from H1, like the backtest"""
+    if not len(h1["t"]): return {k: v[:0] for k, v in h1.items()}
+    g = h1["t"] // 14400 * 14400; keys, idx = np.unique(g, return_index=True); idx = list(idx) + [len(g)]
+    out = dict(t=keys, open=[], high=[], low=[], close=[], volume=[])
+    for a, b in zip(idx[:-1], idx[1:]):
+        out["open"].append(h1["open"][a]); out["high"].append(h1["high"][a:b].max()); out["low"].append(h1["low"][a:b].min())
+        out["close"].append(h1["close"][b - 1]); out["volume"].append(h1["volume"][a:b].sum())
+    out = {k: np.array(v) for k, v in out.items()}
+    if (out["t"][-1] + 14400) > h1["t"][-1] + 3600:                    # drop the H4 still in progress
+        out = {k: v[:-1] for k, v in out.items()}
+    return out
+
+
+CAP = Cap()
+
+
+# ---------------------------------------------------------------- telegram + state
+def load_state():
+    try: return json.load(open(STATE))
+    except Exception: return {"sent": [], "open": {}, "closed": []}
+
+
+def save_state(st):
+    tmp = STATE + ".tmp"; json.dump(st, open(tmp, "w")); os.replace(tmp, STATE)
+
+
+def tg(method, **params):
+    try:
+        return requests.post(f"https://api.telegram.org/bot{TG}/{method}", json=params, timeout=30).json()
+    except Exception as e:
+        print("tg error", e); return {}
+
+
+def send(st, text):
+    tg("sendMessage", chat_id=CHAT_ID, text=text, parse_mode="HTML", disable_web_page_preview=True)
+
+
+def to_freechart(sym, s):
+    """optional: show the signal on the FreeChart chart (off unless FREECHART_URL and SIGNAL_KEY are set)"""
+    if not (FREECHART_URL and SIGNAL_KEY): return
+    try:
+        requests.post(FREECHART_URL + "/api/signal", timeout=15, json=dict(
+            key=SIGNAL_KEY, sym=FC_SYM.get(sym, sym), side="buy" if s["d"] == 1 else "sell", price=s["entry"],
+            sl=s["sl"], tp=s["tp"], tf="5m", note="SMC: H4 FVG → свіп H1 → BOS M5", time=s["t"] * 1000))
+    except Exception as e:
+        print("freechart error", e)
+
+
+def fmt_t(t): return datetime.fromtimestamp(t, timezone.utc).strftime("%d.%m %H:%M UTC")
+
+
+def stats_text(st):
+    cl = st["closed"]
+    if not cl: return "Закритих сигналів ще немає."
+    r = [c["R"] for c in cl]; w = sum(x > 0 for x in r)
+    lines = [f"📊 <b>Результати сигналів</b>", f"Угод: {len(r)} · виграшних: {w} ({100*w/len(r):.0f}%)",
+             f"Сума: <b>{sum(r):+.1f}R</b> · середня: {np.mean(r):+.2f}R"]
+    by = {}
+    for c in cl: by.setdefault(c["sym"], []).append(c["R"])
+    lines += [f"{s}: {len(v)} угод, {sum(v):+.1f}R" for s, v in sorted(by.items())]
+    return "\n".join(lines)
+
+
+def signal_text(sym, s, digits, pip):
+    side = "🟢 LONG" if s["d"] == 1 else "🔴 SHORT"
+    risk = abs(s["entry"] - s["sl"]) / pip
+    unit = "піпсів" if pip < 1 else "пунктів"
+    p = lambda x: f"{x:.{digits}f}"
+    return (f"<b>{side} {sym}</b>\n"
+            f"Вхід по ринку ≈ <b>{p(s['entry'])}</b>\n"
+            f"Стоп: <b>{p(s['sl'])}</b> ({risk:.1f} {unit})\n"
+            f"Тейк 1:4: <b>{p(s['tp'])}</b>\n\n"
+            f"H4 FVG {p(min(s['fvg']))}–{p(max(s['fvg']))} ({fmt_t(s['fvg_t'])})\n"
+            f"Тест H1: {fmt_t(s['test_t'])} · свіп H1: {fmt_t(s['sweep_t'])}\n"
+            f"BOS M5 через {p(s['ref'])} · об'єм руху {s['v_leg']:.2f}×\n"
+            f"Сигнал: {fmt_t(s['t'])}")
+
+
+def check_open(st, sym_key, m5, info):
+    """close open signals whose SL/TP was hit (SL first if both in one candle, as in the backtest)"""
+    sym, _, digits, _ = info
+    for key, v in list(st["open"].items()):
+        if v["inst"] != sym_key: continue
+        idx = np.flatnonzero(m5["t"] >= v["t"])
+        for i in idx:
+            lo, hi = m5["low"][i], m5["high"][i]
+            hit_sl = lo <= v["sl"] if v["d"] == 1 else hi >= v["sl"]
+            hit_tp = hi >= v["tp"] if v["d"] == 1 else lo <= v["tp"]
+            if hit_sl or hit_tp:
+                R = -1.0 if hit_sl else RR
+                st["closed"].append(dict(sym=sym, d=v["d"], t=v["t"], exit=int(m5["t"][i]), R=R))
+                del st["open"][key]
+                send(st, f"{'✅ ТЕЙК' if R > 0 else '❌ СТОП'} {sym} {'LONG' if v['d']==1 else 'SHORT'} · {R:+.0f}R\n"
+                         f"Вхід {v['entry']:.{digits}f} ({fmt_t(v['t'])}) → {fmt_t(int(m5['t'][i]))}\n\n" + stats_text(st))
+                break
+
+
+def scan(st):
+    now = int(time.time())
+    for inst, info in INSTR.items():
+        sym, spread, digits, pip = info
+        try:
+            epic = EPIC.get(inst) or inst
+            m5 = CAP.bars(epic, "MINUTE_5", 300, 24); h1 = CAP.bars(epic, "HOUR", 3600, 100); h4 = h4_from_h1(h1)
+        except Exception as e:
+            print(sym, "data error", e); continue
+        if len(m5["t"]) < 500: continue
+        check_open(st, inst, m5, info)
+        for s in find_setups(m5, h1, h4, spread, since=now - SIGNAL_MAX_AGE):
+            key = f"{sym}|{s['d']}|{s['fvg_t']}|{s['sweep_t']}"
+            if key in st["sent"] or not s["ok"]: continue
+            if any(v["inst"] == inst for v in st["open"].values()): continue     # one position per instrument
+            st["sent"].append(key); st["sent"] = st["sent"][-500:]
+            st["open"][key] = dict(inst=inst, sym=sym, d=s["d"], t=s["t"], entry=round(s["entry"], digits),
+                                   sl=round(s["sl"], digits), tp=round(s["tp"], digits))
+            send(st, signal_text(sym, s, digits, pip)); to_freechart(sym, s); print("SIGNAL", key, flush=True)
+        time.sleep(1)
+
+
+EPIC = {}
+
+
+def main():
+    assert TG and CHAT_ID and CAP_EMAIL and CAP_KEY and CAP_PASS, "Потрібні змінні BOT_TOKEN, CHAT_ID, CAP_EMAIL, CAP_API_KEY, CAP_PASSWORD"
+    st = load_state(); last_bar = 0
+    try:
+        CAP.login()
+    except Exception as e:
+        send(st, "⚠️ Не вдалося увійти в Capital.com API. Перевір CAP_EMAIL, CAP_API_KEY і CAP_PASSWORD у Railway.\n" + str(e)[:300]); raise
+    for inst, (sym, *_) in INSTR.items():
+        EPIC[inst] = CAP.resolve(inst, sym)
+    print("bot started", CAP_HOST, EPIC, flush=True)
+    send(st, "🤖 Сигнали SMC запущено.\nEURUSD, GBPUSD, AUDUSD, GER40, NAS100, JP225 · BOS M5 · тейк 1:4.\n"
+             "Повідомлення приходять тільки тобі. Після кожного закриття — підсумок результатів.")
+    while True:
+        try:
+            bar = int(time.time()) // 300
+            if bar != last_bar and time.time() % 300 > 20:      # 20 s after each M5 close
+                last_bar = bar; scan(st)
+            save_state(st)
+        except Exception:
+            traceback.print_exc()
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()
