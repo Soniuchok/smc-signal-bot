@@ -16,6 +16,10 @@ H4 наратив -> H4 FVG -> тест -> свіп фітілем на H1 -> BO
   CAP_ENV         - demo (за замовчуванням) або live
   STATE_DIR       - необов'язково: папка для state.json (напр. /data, якщо підключено Volume)
   FREECHART_URL, SIGNAL_KEY - необов'язково, на майбутнє: тоді сигнали ще й ідуть на графік FreeChart
+  DEPOSIT         - розмір рахунку в USD для розрахунку лота (за замовчуванням 5000)
+  RISK_PCT        - ризик на угоду у % (за замовчуванням 1)
+  SPEC_GER40, SPEC_NAS100, SPEC_JP225 - розмір контракту індексу у брокера: "розмір,валюта",
+                    напр. "1,EUR" = 1 лот дає 1 EUR за пункт (див. специфікацію символу на платформі)
 """
 import json, os, time, traceback
 from datetime import datetime, timezone
@@ -32,6 +36,16 @@ INSTR = {  # Capital.com epic: (display, spread used in backtest, price digits, 
 }
 SEARCH = {"GER40": "Germany 40", "NAS100": "US Tech 100", "JP225": "Japan 225"}   # fallback search terms
 RR = 4.0
+DEPOSIT = float(os.environ.get("DEPOSIT", "5000") or 5000)
+RISK_PCT = float(os.environ.get("RISK_PCT", "1") or 1)
+# contract size per 1 lot and the currency the price is quoted in
+SPEC = {"EURUSD": (100000, "USD"), "GBPUSD": (100000, "USD"), "AUDUSD": (100000, "USD"),
+        "GER40": (1, "EUR"), "NAS100": (1, "USD"), "JP225": (1, "JPY")}
+for _k in ("GER40", "NAS100", "JP225"):
+    _v = os.environ.get("SPEC_" + _k)
+    if _v:
+        try: _a, _c = _v.split(","); SPEC[_k] = (float(_a), _c.strip().upper())
+        except Exception: print("bad SPEC_" + _k, _v)
 VLEG_MAX = 1.83
 SIGNAL_MAX_AGE = 15 * 60          # don't send setups older than this (s)
 TG = os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
@@ -166,6 +180,12 @@ class Cap:
             r.raise_for_status(); time.sleep(0.15); return r.json()
         raise RuntimeError(f"GET {path} failed")
 
+    def price(self, epic):
+        j = self.get(f"/api/v1/markets/{epic}") or {}
+        sn = j.get("snapshot") or {}
+        b, o = sn.get("bid"), sn.get("offer")
+        return (float(b) + float(o)) / 2 if b and o else None
+
     def resolve(self, epic, sym):
         if self.get(f"/api/v1/markets/{epic}") is not None: return epic
         j = self.get("/api/v1/markets", {"searchTerm": SEARCH.get(sym, sym)}) or {}
@@ -264,6 +284,37 @@ def stats_text(st):
     return "\n".join(lines)
 
 
+def usd_per_unit(ccy):
+    """value in USD of 1 unit of the quote currency"""
+    if ccy == "USD": return 1.0
+    try:
+        if ccy == "EUR": return CAP.price("EURUSD")
+        if ccy == "JPY":
+            p = CAP.price("USDJPY"); return 1 / p if p else None
+        if ccy == "GBP": return CAP.price("GBPUSD")
+    except Exception as e:
+        print("fx rate error", e)
+    return None
+
+
+def position_size(sym, s):
+    size, ccy = SPEC[sym]; rate = usd_per_unit(ccy)
+    risk_usd = DEPOSIT * RISK_PCT / 100
+    dist = abs(s["entry"] - s["sl"])
+    if not rate or dist <= 0: return None, risk_usd
+    lots = risk_usd / (dist * size * rate)
+    return int(lots * 100) / 100, risk_usd          # round DOWN to 0.01 so risk never exceeds the limit
+
+
+def lot_line(sym, s):
+    lots, risk_usd = position_size(sym, s)
+    if lots is None: return f"Об'єм: не вдалося порахувати (ризик {RISK_PCT:g}% = ${risk_usd:,.0f})"
+    if lots < 0.01: return f"Об'єм: менше 0.01 лота — стоп завеликий для ризику {RISK_PCT:g}%"
+    size, ccy = SPEC[sym]
+    note = "" if size == 100000 else f" · контракт {size:g} {ccy}/пункт"
+    return f"Об'єм: <b>{lots:.2f} лота</b> (ризик {RISK_PCT:g}% = ${risk_usd:,.0f}){note}"
+
+
 def signal_text(sym, s, digits, pip):
     side = "🟢 LONG" if s["d"] == 1 else "🔴 SHORT"
     risk = abs(s["entry"] - s["sl"]) / pip
@@ -272,7 +323,8 @@ def signal_text(sym, s, digits, pip):
     return (f"<b>{side} {sym}</b>\n"
             f"Вхід по ринку ≈ <b>{p(s['entry'])}</b>\n"
             f"Стоп: <b>{p(s['sl'])}</b> ({risk:.1f} {unit})\n"
-            f"Тейк 1:4: <b>{p(s['tp'])}</b>\n\n"
+            f"Тейк 1:4: <b>{p(s['tp'])}</b>\n"
+            + lot_line(sym, s) + "\n\n"
             f"H4 FVG {p(min(s['fvg']))}–{p(max(s['fvg']))} ({fmt_t(s['fvg_t'])})\n"
             f"Тест H1: {fmt_t(s['test_t'])} · свіп H1: {fmt_t(s['sweep_t'])}\n"
             f"BOS M5 через {p(s['ref'])} · об'єм руху {s['v_leg']:.2f}×\n"
