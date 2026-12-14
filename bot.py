@@ -401,6 +401,25 @@ def signal_text(sym, s, digits, pip):
             f"Сигнал: {fmt_t(s['t'])}")
 
 
+def skip_reasons(s):
+    """why a found setup was not signalled (empty list = it passes all filters)"""
+    r = []
+    wd = datetime.fromtimestamp(s["t"], timezone.utc).weekday()
+    if wd == 4: r.append("п'ятниця (п'ятниці виключені)")
+    if SKIP_MONDAY and wd == 0: r.append("понеділок вимкнено (SKIP_MONDAY)")
+    if not s["v_leg"] < VLEG_MAX: r.append(f"об'єм руху {s['v_leg']:.2f}× ≥ {VLEG_MAX}")
+    if s["d1v"] < D1VOL_MIN: r.append(f"денний об'єм {s['d1v']:.2f}× < {D1VOL_MIN}")
+    if not (s.get("smt") or s.get("pd", 1) < 0.5):
+        r.append(f"немає SMT і вхід не в {'дисконті' if s['d'] == 1 else 'премії'} попер. дня ({s.get('pd', float('nan')):.2f})")
+    return r
+
+
+def setup_line(sym, s, digits):
+    p = lambda x: f"{x:.{digits}f}"
+    return (f"{sym} {'LONG' if s['d'] == 1 else 'SHORT'} · вхід {p(s['entry'])} · SL {p(s['sl'])} · {fmt_t(s['t'])}\n"
+            f"FVG {p(min(s['fvg']))}–{p(max(s['fvg']))} · свіп {fmt_t(s['sweep_t'])}")
+
+
 def check_open(st, sym_key, m5, info):
     """close open signals whose SL/TP was hit (SL first if both in one candle, as in the backtest)"""
     sym, _, digits, _ = info
@@ -435,10 +454,19 @@ def scan(st):
         check_open(st, inst, m5, info)
         for s in find_setups(m5, h1, h4, spread, since=now - SIGNAL_MAX_AGE):
             key = f"{sym}|{s['d']}|{s['fvg_t']}|{s['sweep_t']}"
-            if key in st["sent"] or not s["ok"]: continue
+            if key in st["sent"]: continue
             s = enrich(sym, s, h1, m5, peer_h1)
-            if not s["ok"]: continue
-            if any(v["inst"] == inst for v in st["open"].values()): continue     # one position per instrument
+            why = skip_reasons(s)
+            if not why and any(v["inst"] == inst for v in st["open"].values()):    # one position per instrument
+                why = [f"по {sym} вже відкрита угода"]
+            if why:
+                st["sent"].append(key); st["sent"] = st["sent"][-500:]
+                sk = f"{sym}|{s['d']}|{s['sweep_t']}"; st.setdefault("skipped", [])
+                if SHOW_SKIPPED and sk not in st["skipped"]:
+                    st["skipped"] = (st["skipped"] + [sk])[-300:]
+                    send(st, "⚪ Сетап пропущено\n" + setup_line(sym, s, digits) + "\nПричина: " + "; ".join(why))
+                print("SKIPPED", key, why, flush=True)
+                continue
             st["sent"].append(key); st["sent"] = st["sent"][-500:]
             st["open"][key] = dict(inst=inst, sym=sym, d=s["d"], t=s["t"], entry=round(s["entry"], digits),
                                    sl=round(s["sl"], digits), tp=round(s["tp"], digits))
@@ -446,6 +474,30 @@ def scan(st):
 
 
 EPIC = {}
+SHOW_SKIPPED = os.environ.get("SHOW_SKIPPED", "1") == "1"
+
+
+def report_today(st):
+    """on start: list every setup found since 00:00 UTC today (signalled or not) — information only"""
+    since = int(time.time()) // 86400 * 86400; D = {}
+    for inst, info in INSTR.items():
+        try:
+            m5 = CAP.bars(EPIC.get(inst) or inst, "MINUTE_5", 300, 24); h1 = CAP.bars(EPIC.get(inst) or inst, "HOUR", 3600, 150)
+            if len(m5["t"]) >= 500: D[inst] = (m5, h1, h4_from_h1(h1))
+        except Exception as e:
+            print(info[0], "data error", e)
+    peer_h1 = {INSTR[i][0]: v[1] for i, v in D.items()}
+    lines = []; seen = set()
+    for inst, (m5, h1, h4) in D.items():
+        sym, spread, digits, pip = INSTR[inst]
+        for s in find_setups(m5, h1, h4, spread, since=since):
+            s = enrich(sym, s, h1, m5, peer_h1); why = skip_reasons(s)
+            key2 = (sym, s["d"], s["sweep_t"])
+            if key2 in seen: continue
+            seen.add(key2)
+            lines.append(setup_line(sym, s, digits) + "\n" + ("✅ проходить усі фільтри" if not why else "⚪ " + "; ".join(why)))
+    send(st, "📋 Сетапи за сьогодні (з 00:00 UTC):\n\n" + ("\n\n".join(lines) if lines else
+         "жодного сетапу H4 FVG → тест H1 → свіп H1 → BOS M5 не знайдено") + "\n\nДані: " + ", ".join(INSTR[i][0] for i in D))
 
 
 def main():
@@ -461,6 +513,10 @@ def main():
     for inst, (sym, *_) in INSTR.items():
         EPIC[inst] = CAP.resolve(inst, sym)
     print("bot started", CAP_HOST, EPIC, flush=True)
+    try:
+        report_today(st)
+    except Exception as e:
+        print("report error", e, flush=True)
     send(st, "🤖 Сигнали SMC запущено.\nEURUSD, GBPUSD, AUDUSD, GER40, NAS100, JP225 · BOS M5 · тейк 1:4.\n"
              "Повідомлення приходять тільки тобі. Після кожного закриття — підсумок результатів.")
     while True:
