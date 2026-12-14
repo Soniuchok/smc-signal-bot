@@ -38,6 +38,10 @@ SEARCH = {"GER40": "Germany 40", "NAS100": "US Tech 100", "JP225": "Japan 225"} 
 RR = 4.0
 DEPOSIT = float(os.environ.get("DEPOSIT", "5000") or 5000)
 RISK_PCT = float(os.environ.get("RISK_PCT", "1") or 1)
+RISK_PCT_APLUS = float(os.environ.get("RISK_PCT_APLUS", "1.5") or 1.5)   # risk on ⭐ A+ setups
+SKIP_MONDAY = os.environ.get("SKIP_MONDAY", "0") == "1"
+PEERS = {"EURUSD": ["GBPUSD", "AUDUSD"], "GBPUSD": ["EURUSD"], "AUDUSD": ["EURUSD"],
+         "NAS100": ["GER40"], "GER40": ["NAS100"], "JP225": ["NAS100"]}
 # contract size per 1 lot and the currency the price is quoted in
 SPEC = {"EURUSD": (100000, "USD"), "GBPUSD": (100000, "USD"), "AUDUSD": (100000, "USD"),
         "GER40": (1, "EUR"), "NAS100": (1, "USD"), "JP225": (1, "JPY")}
@@ -47,6 +51,7 @@ for _k in ("GER40", "NAS100", "JP225"):
         try: _a, _c = _v.split(","); SPEC[_k] = (float(_a), _c.strip().upper())
         except Exception: print("bad SPEC_" + _k, _v)
 VLEG_MAX = 1.83
+D1VOL_MIN = 0.87      # skip setups when the last 5 days' volume is < 0.87x the 100-day average (quiet market)
 SIGNAL_MAX_AGE = 15 * 60          # don't send setups older than this (s)
 TG = os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "").strip()
@@ -82,6 +87,16 @@ def narrative(h4):
     return nar
 
 
+def d1_vol_regime(h1):
+    """(close_time[], ratio[]) of daily volume: mean of last 5 UTC days / mean of last 100 days"""
+    day = h1["t"] // 86400
+    keys, inv = np.unique(day, return_inverse=True)
+    vol = np.bincount(inv, weights=h1["volume"])
+    v5 = np.convolve(vol, np.ones(5) / 5, mode="full")[:len(vol)]
+    v100 = np.array([vol[max(0, i - 99):i + 1].mean() if i >= 99 else np.nan for i in range(len(vol))])
+    return keys * 86400 + 86400, v5 / v100
+
+
 def find_setups(m5, h1, h4, spread, since=0):
     """m5/h1/h4: dict of numpy arrays t(open time, s), open, high, low, close, volume — complete candles only.
     Returns setups whose entry time >= since."""
@@ -89,6 +104,7 @@ def find_setups(m5, h1, h4, spread, since=0):
     nar_at = lambda tc: nar[np.searchsorted(h4c, tc, side="right") - 1] if np.searchsorted(h4c, tc, side="right") > 0 else 0
     T1, T5 = h1["t"], m5["t"]
     f1 = fractals(h1["high"], h1["low"]); f5 = fractals(m5["high"], m5["low"])
+    dv_t, dv = d1_vol_regime(h1)
     out = []
     for k in range(2, len(h4t)):
         t_form = h4t[k] + 14400
@@ -142,11 +158,58 @@ def find_setups(m5, h1, h4, spread, since=0):
             pre = m5["volume"][max(0, s - 60):s].mean(); leg = m5["volume"][s:y_bos + 1].mean()
             v_leg = leg / pre if pre > 0 else np.inf
             wd = datetime.fromtimestamp(t_order, timezone.utc).weekday()
+            qd = np.searchsorted(dv_t, t_order, side="right") - 1
+            d1v = float(dv[qd]) if qd >= 0 and np.isfinite(dv[qd]) else np.nan
             out.append(dict(d=d, t=t_order, entry=float(entry * d), sl=float(sl * d), tp=float((entry + RR * risk) * d),
                             fvg=(float(bot * d), float(top * d)), fvg_t=int(h4t[k]), test_t=int(T1[j]), sweep_t=int(ts),
-                            ref=float(ref * d), v_leg=float(v_leg), friday=wd == 4,
-                            ok=(wd != 4 and v_leg < VLEG_MAX)))
+                            ref=float(ref * d), v_leg=float(v_leg), friday=wd == 4, d1v=d1v,
+                            ok=(wd != 4 and v_leg < VLEG_MAX and not (d1v < D1VOL_MIN))))
     return out
+
+
+def daily_from_h1(h1):
+    day = h1["t"] // 86400
+    keys, idx = np.unique(day, return_index=True); idx = list(idx) + [len(day)]
+    hi = np.array([h1["high"][a:b].max() for a, b in zip(idx[:-1], idx[1:])])
+    lo = np.array([h1["low"][a:b].min() for a, b in zip(idx[:-1], idx[1:])])
+    return keys * 86400, hi, lo
+
+
+def enrich(sym, s, h1, m5, peer_h1):
+    """SMT with correlated instruments, previous-day discount/premium and D1-FVG confluence (A+)"""
+    d = s["d"]
+    # SMT: correlated instrument did NOT take its own test-hour extreme between test and sweep
+    v = []
+    for p in PEERS.get(sym, []):
+        ph = peer_h1.get(p)
+        if ph is None or not len(ph["t"]): continue
+        i = np.searchsorted(ph["t"], s["test_t"]); j = np.searchsorted(ph["t"], s["sweep_t"])
+        if i >= len(ph["t"]) or j >= len(ph["t"]) or ph["t"][i] != s["test_t"] or ph["t"][j] != s["sweep_t"] or j < i + 3: continue
+        if d == 1: v.append(ph["low"][i + 3:j + 1].min() > ph["low"][i])
+        else: v.append(ph["high"][i + 3:j + 1].max() < ph["high"][i])
+    s["smt"] = bool(v) and any(v)
+    # previous UTC day range position (0 = discount for longs / premium for shorts)
+    dt, dh, dl = daily_from_h1(h1)
+    kd = np.searchsorted(dt + 86400, s["t"], side="right")
+    s["pd"] = np.nan
+    if kd >= 1 and dh[kd - 1] > dl[kd - 1]:
+        x = (s["entry"] - dl[kd - 1]) / (dh[kd - 1] - dl[kd - 1]); s["pd"] = float(x if d == 1 else 1 - x)
+    # A+: H4 FVG overlaps a same-direction D1 FVG that was formed before it and not yet filled at entry
+    flo, fhi = sorted(s["fvg"]); s["aplus"] = False
+    for i in range(2, kd):
+        if d == 1 and dl[i] > dh[i - 2]: lo, hi = dh[i - 2], dl[i]
+        elif d == -1 and dh[i] < dl[i - 2]: lo, hi = dh[i], dl[i - 2]
+        else: continue
+        tc = dt[i] + 86400
+        if tc > s["fvg_t"] + 14400 or hi < flo or lo > fhi: continue
+        a = np.searchsorted(h1["t"], tc); b = np.searchsorted(h1["t"] + 3600, s["t"], side="right")
+        c0 = np.searchsorted(m5["t"], h1["t"][b - 1] + 3600 if b > a else tc); c1 = np.searchsorted(m5["t"] + 300, s["t"], side="right")
+        if d == 1: filled = (h1["low"][a:b] <= lo).any() or (m5["low"][c0:c1] <= lo).any()
+        else: filled = (h1["high"][a:b] >= hi).any() or (m5["high"][c0:c1] >= hi).any()
+        if not filled: s["aplus"] = True; break
+    wd = datetime.fromtimestamp(s["t"], timezone.utc).weekday()
+    s["ok"] = s["ok"] and (s["smt"] or s["pd"] < 0.5) and not (SKIP_MONDAY and wd == 0)
+    return s
 
 
 # ---------------------------------------------------------------- data (Capital.com REST)
@@ -297,9 +360,12 @@ def usd_per_unit(ccy):
     return None
 
 
+def risk_pct(s): return RISK_PCT_APLUS if s.get("aplus") else RISK_PCT
+
+
 def position_size(sym, s):
     size, ccy = SPEC[sym]; rate = usd_per_unit(ccy)
-    risk_usd = DEPOSIT * RISK_PCT / 100
+    risk_usd = DEPOSIT * risk_pct(s) / 100
     dist = abs(s["entry"] - s["sl"])
     if not rate or dist <= 0: return None, risk_usd
     lots = risk_usd / (dist * size * rate)
@@ -308,11 +374,12 @@ def position_size(sym, s):
 
 def lot_line(sym, s):
     lots, risk_usd = position_size(sym, s)
-    if lots is None: return f"Об'єм: не вдалося порахувати (ризик {RISK_PCT:g}% = ${risk_usd:,.0f})"
-    if lots < 0.01: return f"Об'єм: менше 0.01 лота — стоп завеликий для ризику {RISK_PCT:g}%"
+    rp = risk_pct(s)
+    if lots is None: return f"Об'єм: не вдалося порахувати (ризик {rp:g}% = ${risk_usd:,.0f})"
+    if lots < 0.01: return f"Об'єм: менше 0.01 лота — стоп завеликий для ризику {rp:g}%"
     size, ccy = SPEC[sym]
     note = "" if size == 100000 else f" · контракт {size:g} {ccy}/пункт"
-    return f"Об'єм: <b>{lots:.2f} лота</b> (ризик {RISK_PCT:g}% = ${risk_usd:,.0f}){note}"
+    return f"Об'єм: <b>{lots:.2f} лота</b> (ризик {rp:g}% = ${risk_usd:,.0f}){note}"
 
 
 def signal_text(sym, s, digits, pip):
@@ -320,14 +387,17 @@ def signal_text(sym, s, digits, pip):
     risk = abs(s["entry"] - s["sl"]) / pip
     unit = "піпсів" if pip < 1 else "пунктів"
     p = lambda x: f"{x:.{digits}f}"
-    return (f"<b>{side} {sym}</b>\n"
+    head = "⭐ <b>A+</b> · H4 FVG всередині D1 FVG\n" if s.get("aplus") else ""
+    conf = " · ".join(x for x in ["SMT ✅" if s.get("smt") else "", "дисконт попер. дня ✅" if s.get("pd", 1) < 0.5 else ""] if x)
+    return (head + f"<b>{side} {sym}</b>\n"
             f"Вхід по ринку ≈ <b>{p(s['entry'])}</b>\n"
             f"Стоп: <b>{p(s['sl'])}</b> ({risk:.1f} {unit})\n"
             f"Тейк 1:4: <b>{p(s['tp'])}</b>\n"
             + lot_line(sym, s) + "\n\n"
             f"H4 FVG {p(min(s['fvg']))}–{p(max(s['fvg']))} ({fmt_t(s['fvg_t'])})\n"
             f"Тест H1: {fmt_t(s['test_t'])} · свіп H1: {fmt_t(s['sweep_t'])}\n"
-            f"BOS M5 через {p(s['ref'])} · об'єм руху {s['v_leg']:.2f}×\n"
+            f"BOS M5 через {p(s['ref'])} · об'єм руху {s['v_leg']:.2f}× · денний об'єм {s['d1v']:.2f}×\n"
+            f"Підтвердження: {conf}\n"
             f"Сигнал: {fmt_t(s['t'])}")
 
 
@@ -351,25 +421,28 @@ def check_open(st, sym_key, m5, info):
 
 
 def scan(st):
-    now = int(time.time())
+    now = int(time.time()); D = {}
     for inst, info in INSTR.items():
-        sym, spread, digits, pip = info
         try:
             epic = EPIC.get(inst) or inst
-            m5 = CAP.bars(epic, "MINUTE_5", 300, 24); h1 = CAP.bars(epic, "HOUR", 3600, 100); h4 = h4_from_h1(h1)
+            m5 = CAP.bars(epic, "MINUTE_5", 300, 24); h1 = CAP.bars(epic, "HOUR", 3600, 150)
+            if len(m5["t"]) >= 500: D[inst] = (m5, h1, h4_from_h1(h1))
         except Exception as e:
-            print(sym, "data error", e); continue
-        if len(m5["t"]) < 500: continue
+            print(info[0], "data error", e)
+    peer_h1 = {INSTR[i][0]: v[1] for i, v in D.items()}
+    for inst, (m5, h1, h4) in D.items():
+        info = INSTR[inst]; sym, spread, digits, pip = info
         check_open(st, inst, m5, info)
         for s in find_setups(m5, h1, h4, spread, since=now - SIGNAL_MAX_AGE):
             key = f"{sym}|{s['d']}|{s['fvg_t']}|{s['sweep_t']}"
             if key in st["sent"] or not s["ok"]: continue
+            s = enrich(sym, s, h1, m5, peer_h1)
+            if not s["ok"]: continue
             if any(v["inst"] == inst for v in st["open"].values()): continue     # one position per instrument
             st["sent"].append(key); st["sent"] = st["sent"][-500:]
             st["open"][key] = dict(inst=inst, sym=sym, d=s["d"], t=s["t"], entry=round(s["entry"], digits),
                                    sl=round(s["sl"], digits), tp=round(s["tp"], digits))
             send(st, signal_text(sym, s, digits, pip)); to_freechart(sym, s); print("SIGNAL", key, flush=True)
-        time.sleep(1)
 
 
 EPIC = {}
