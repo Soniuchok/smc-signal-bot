@@ -22,7 +22,8 @@ H4 наратив -> H4 FVG -> тест -> свіп фітілем на H1 -> BO
                     напр. "1,EUR" = 1 лот дає 1 EUR за пункт (див. специфікацію символу на платформі)
 """
 import json, os, time, traceback
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 import numpy as np, requests
 
 # ---------------------------------------------------------------- settings
@@ -34,7 +35,8 @@ INSTR = {  # Capital.com epic: (display, spread used in backtest, price digits, 
     "US100": ("NAS100", 1.5, 1, 1.0),
     "J225": ("JP225", 10.0, 0, 1.0),
 }
-SEARCH = {"GER40": "Germany 40", "NAS100": "US Tech 100", "JP225": "Japan 225"}   # fallback search terms
+SEARCH = {"GER40": "Germany 40", "NAS100": "US Tech 100", "JP225": "Japan 225", "US500": "US 500", "US30": "Wall Street",
+          "UK100": "UK 100", "FR40": "France 40"}   # fallback search terms
 RR = 4.0
 DEPOSIT = float(os.environ.get("DEPOSIT", "5000") or 5000)
 RISK_PCT = float(os.environ.get("RISK_PCT", "1") or 1)
@@ -45,7 +47,7 @@ PEERS = {"EURUSD": ["GBPUSD", "AUDUSD"], "GBPUSD": ["EURUSD"], "AUDUSD": ["EURUS
 # contract size per 1 lot and the currency the price is quoted in
 SPEC = {"EURUSD": (100000, "USD"), "GBPUSD": (100000, "USD"), "AUDUSD": (100000, "USD"),
         "GER40": (1, "EUR"), "NAS100": (1, "USD"), "JP225": (1, "JPY")}
-for _k in ("GER40", "NAS100", "JP225"):
+for _k in ("GER40", "NAS100", "JP225", "US500", "US30", "UK100", "FR40"):
     _v = os.environ.get("SPEC_" + _k)
     if _v:
         try: _a, _c = _v.split(","); SPEC[_k] = (float(_a), _c.strip().upper())
@@ -271,12 +273,16 @@ class Cap:
     def bars(self, epic, res, sec, days):
         """cached candles; first call loads `days` of history in 1000-bar windows, later calls only the tail"""
         key = (epic, res); now = int(time.time()); c = self.cache.setdefault(key, {})
-        start = (max(c) - 6 * sec) if c else now - days * 86400
+        if not hasattr(self, "keep"): self.keep = {}
+        have = min(c) if c else None
+        start = (max(c) - 6 * sec) if c and have <= now - days * 86400 + 4 * 86400 else now - days * 86400
+        if c and start == now - days * 86400: c.clear()
         t = start
         while t < now:
             c.update(self._fetch(epic, res, t, min(now, t + 999 * sec))); t += 999 * sec
-        for k in [k for k in c if k < now - days * 86400]: del c[k]
-        ts = sorted(k for k in c if k + sec <= now)                    # complete candles only
+        keep = self.keep.setdefault(key, days); self.keep[key] = keep = max(keep, days)
+        for k in [k for k in c if k < now - keep * 86400]: del c[k]
+        ts = sorted(k for k in c if k + sec <= now and k >= now - days * 86400)   # complete candles, requested window
         a = np.array([c[k] for k in ts]) if ts else np.zeros((0, 5))
         return dict(t=np.array(ts, dtype=np.int64), open=a[:, 0], high=a[:, 1], low=a[:, 2], close=a[:, 3], volume=a[:, 4])
 
@@ -473,6 +479,129 @@ def scan(st):
             send(st, signal_text(sym, s, digits, pip)); to_freechart(sym, s); print("SIGNAL", key, flush=True)
 
 
+# ---------------------------------------------------------------- RSI(2) mean reversion on indices (daily, long only)
+RSI2_ON = os.environ.get("RSI2", "1") == "1"
+RSI_INSTR = {"DE40": ("GER40", 1), "US100": ("NAS100", 1), "US500": ("US500", 1), "US30": ("US30", 0),
+             "UK100": ("UK100", 1), "FR40": ("FR40", 1), "J225": ("JP225", 0)}      # order = priority (as backtest)
+RSI_LEVEL, RSI_ATR_MULT, RSI_MAX_DAYS, RSI_MAX_OPEN = 10.0, 2.0, 10, 3
+NY = ZoneInfo("America/New_York")
+
+
+def ny_day(t):
+    """trading day key: day rolls at 17:00 New York (same as the backtest)"""
+    return (datetime.fromtimestamp(int(t), NY) + timedelta(hours=7)).date().isoformat()
+
+
+def rsi_daily_bars(h1, last_price=None, now=None):
+    """D1 bars (17:00 NY roll) from H1; the running day is closed with the live price"""
+    days = {}
+    for i, t in enumerate(h1["t"]):
+        k = ny_day(t); b = days.get(k)
+        if b is None: days[k] = [h1["open"][i], h1["high"][i], h1["low"][i], h1["close"][i], 1]
+        else: b[1] = max(b[1], h1["high"][i]); b[2] = min(b[2], h1["low"][i]); b[3] = h1["close"][i]; b[4] += 1
+    if last_price is not None and now is not None:
+        k = ny_day(now); b = days.get(k)
+        if b is None: days[k] = [last_price, last_price, last_price, last_price, 5]
+        else: b[1] = max(b[1], last_price); b[2] = min(b[2], last_price); b[3] = last_price; b[4] = max(b[4], 5)
+    keys = [k for k in sorted(days) if days[k][4] >= 5]                 # drop stub days (backtest: >= 5 h of data)
+    a = np.array([days[k][:4] for k in keys]) if keys else np.zeros((0, 4))
+    return keys, a[:, 0], a[:, 1], a[:, 2], a[:, 3]
+
+
+def rsi_ind(H, L, C):
+    d = np.diff(C, prepend=C[0])
+    def ewm(x, alpha):                                                   # pandas ewm(alpha, adjust=True)
+        out = np.empty(len(x)); num = den = 0.0
+        for i, v in enumerate(x):
+            num = num * (1 - alpha) + v; den = den * (1 - alpha) + 1; out[i] = num / den
+        return out
+    up = ewm(np.maximum(d, 0), 0.5); dn = ewm(np.maximum(-d, 0), 0.5)
+    rsi = 100 - 100 / (1 + up / np.where(dn == 0, 1e-12, dn))
+    pc = np.r_[np.nan, C[:-1]]
+    tr = np.maximum(H - L, np.maximum(np.abs(H - pc), np.abs(L - pc)))
+    atr = np.array([np.mean(tr[i - 13:i + 1]) if i >= 14 else np.nan for i in range(len(C))])
+    sma = lambda n: np.array([np.mean(C[i - n + 1:i + 1]) if i >= n - 1 else np.nan for i in range(len(C))])
+    return rsi, sma(200), sma(5), atr
+
+
+def rsi_lot_line(sym, entry, sl):
+    risk_usd = DEPOSIT * RISK_PCT / 100; dist = abs(entry - sl)
+    if sym in SPEC:
+        lots, _ = position_size(sym, dict(entry=entry, sl=sl))
+        size, ccy = SPEC[sym]
+        if lots is not None and lots >= 0.01: return f"Об'єм: <b>{lots:.2f} лота</b> (ризик {RISK_PCT:g}% = ${risk_usd:,.0f}) · контракт {size:g} {ccy}/пункт"
+        if lots is not None: return f"Об'єм: менше 0.01 лота — стоп завеликий для ризику {RISK_PCT:g}%"
+    return (f"Об'єм: ризик {RISK_PCT:g}% = ${risk_usd:,.0f} → ${risk_usd / dist:,.2f} на 1 пункт ціни. "
+            f"Лот = це число ÷ вартість пункту 1 лота у твоєму терміналі (додай SPEC_{sym} у Railway, і бот рахуватиме сам)")
+
+
+def rsi_daily(st):
+    """run ~10 min before the 17:00 NY daily close: manage open RSI(2) trades, then look for new entries"""
+    now = int(time.time()); pos = st.setdefault("rsi_open", {}); today = ny_day(now)
+    data = {}
+    for epic, (sym, dg) in RSI_INSTR.items():
+        try:
+            ep = EPIC.get(epic) or epic
+            h1 = CAP.bars(ep, "HOUR", 3600, 330); px = CAP.price(ep)
+            if px is None or len(h1["t"]) < 1000: continue
+            data[sym] = (ep, dg, h1, px)
+        except Exception as e:
+            print("rsi data error", sym, e, flush=True)
+    # exits
+    for sym, p in list(pos.items()):
+        if sym not in data: continue
+        ep, dg, h1, px = data[sym]
+        keys, O, H, L, C = rsi_daily_bars(h1, px, now)
+        rsi, s200, s5, atr = rsi_ind(H, L, C)
+        lo_since = h1["low"][h1["t"] >= p["t"]]
+        held = sum(1 for k in keys if k > p["day"])
+        if len(lo_since) and lo_since.min() <= p["sl"]: R, why, ex = -1.0, "стоп", p["sl"]
+        elif C[-1] > s5[-1]: R, why, ex = (px - p["entry"]) / (p["entry"] - p["sl"]), "закриття вище SMA5", px
+        elif held >= RSI_MAX_DAYS: R, why, ex = (px - p["entry"]) / (p["entry"] - p["sl"]), f"{RSI_MAX_DAYS} днів у позиції", px
+        else: continue
+        del pos[sym]
+        st["closed"].append(dict(sym=f"{sym} RSI2", d=1, t=p["t"], exit=now, R=round(R, 2)))
+        send(st, f"{'✅' if R > 0 else '❌'} RSI(2) {sym}: <b>закрий по ринку</b> ≈ {ex:.{dg}f} · {R:+.2f}R\n"
+                 f"Причина: {why} · вхід {p['entry']:.{dg}f} ({fmt_t(p['t'])})\n\n" + stats_text(st))
+    # entries
+    for sym in [v[0] for v in RSI_INSTR.values()]:
+        if sym not in data or sym in pos or len(pos) >= RSI_MAX_OPEN: continue
+        ep, dg, h1, px = data[sym]
+        keys, O, H, L, C = rsi_daily_bars(h1, px, now)
+        if len(C) < 201: continue
+        rsi, s200, s5, atr = rsi_ind(H, L, C)
+        if not (rsi[-1] < RSI_LEVEL and C[-1] > s200[-1] and np.isfinite(atr[-1])): continue
+        entry = px; sl = entry - RSI_ATR_MULT * atr[-1]
+        pos[sym] = dict(t=now, day=keys[-1], entry=entry, sl=sl)
+        send(st, f"🟢 <b>RSI(2) LONG {sym}</b>\nВхід по ринку ≈ <b>{entry:.{dg}f}</b> (закриття дня)\n"
+                 f"Стоп: <b>{sl:.{dg}f}</b> ({entry - sl:.{dg}f} пунктів, 2×ATR)\n{rsi_lot_line(sym, entry, sl)}\n\n"
+                 f"Тейку немає. Вихід: коли денна свічка закриється вище SMA5 (зараз {s5[-1]:.{dg}f}) "
+                 f"або через {RSI_MAX_DAYS} днів — бот напише «закрий».\n"
+                 f"RSI(2) = {rsi[-1]:.1f} · ціна вище SMA200 ({s200[-1]:.{dg}f}) · відкрито RSI-угод: {len(pos)}/{RSI_MAX_OPEN}")
+        print("RSI2 SIGNAL", sym, entry, sl, flush=True)
+
+
+def rsi_stop_watch(st):
+    """every scan: warn as soon as an open RSI(2) trade hits its stop"""
+    for sym, p in list(st.get("rsi_open", {}).items()):
+        ep = EPIC.get(next(e for e, v in RSI_INSTR.items() if v[0] == sym)) or sym
+        try: px = CAP.price(ep)
+        except Exception: continue
+        if px is not None and px <= p["sl"]:
+            del st["rsi_open"][sym]
+            st["closed"].append(dict(sym=f"{sym} RSI2", d=1, t=p["t"], exit=int(time.time()), R=-1.0))
+            send(st, f"❌ RSI(2) {sym}: стоп {p['sl']:.1f} · −1R\n\n" + stats_text(st))
+
+
+def rsi_due(st, now):
+    """True once per trading day, 16:50–16:59 New York time, Mon–Fri"""
+    ny = datetime.fromtimestamp(now, NY)
+    if ny.weekday() >= 5 or not (ny.hour == 16 and ny.minute >= 50): return False
+    k = ny.date().isoformat()
+    if st.get("rsi_last") == k: return False
+    st["rsi_last"] = k; return True
+
+
 EPIC = {}
 SHOW_SKIPPED = os.environ.get("SHOW_SKIPPED", "1") == "1"
 
@@ -512,18 +641,27 @@ def main():
         send(st, "⚠️ Не вдалося увійти в Capital.com API. Перевір CAP_EMAIL, CAP_API_KEY і CAP_PASSWORD у Railway.\n" + str(e)[:300]); raise
     for inst, (sym, *_) in INSTR.items():
         EPIC[inst] = CAP.resolve(inst, sym)
+    if RSI2_ON:
+        for inst, (sym, _) in RSI_INSTR.items():
+            if inst not in EPIC:
+                try: EPIC[inst] = CAP.resolve(inst, sym)
+                except Exception as e: print("rsi epic error", sym, e, flush=True)
     print("bot started", CAP_HOST, EPIC, flush=True)
     try:
         report_today(st)
     except Exception as e:
         print("report error", e, flush=True)
     send(st, "🤖 Сигнали SMC запущено.\nEURUSD, GBPUSD, AUDUSD, GER40, NAS100, JP225 · BOS M5 · тейк 1:4.\n"
-             "Повідомлення приходять тільки тобі. Після кожного закриття — підсумок результатів.")
+             "Повідомлення приходять тільки тобі. Після кожного закриття — підсумок результатів."
+             + ("\n➕ RSI(2): GER40, NAS100, US500, US30, UK100, FR40, JP225 · щодня о 16:50 Нью-Йорка · до 3 угод." if RSI2_ON else ""))
     while True:
         try:
             bar = int(time.time()) // 300
             if bar != last_bar and time.time() % 300 > 20:      # 20 s after each M5 close
                 last_bar = bar; scan(st)
+                if RSI2_ON:
+                    rsi_stop_watch(st)
+                    if rsi_due(st, int(time.time())): rsi_daily(st)
             save_state(st)
         except Exception:
             traceback.print_exc()
