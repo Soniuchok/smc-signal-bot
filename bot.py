@@ -388,7 +388,7 @@ def signal_text(sym, s, digits, pip):
     unit = "піпсів" if pip < 1 else "пунктів"
     p = lambda x: f"{x:.{digits}f}"
     head = "⭐ <b>A+</b> · H4 FVG всередині D1 FVG\n" if s.get("aplus") else ""
-    conf = " · ".join(x for x in ["SMT ✅" if s.get("smt") else "", "дисконт попер. дня ✅" if s.get("pd", 1) < 0.5 else ""] if x)
+    conf = " · ".join(x for x in ["SMT ✅" if s.get("smt") else "", ("дисконт" if s["d"] == 1 else "премія") + " попер. дня ✅" if s.get("pd", 1) < 0.5 else ""] if x)
     return (head + f"<b>{side} {sym}</b>\n"
             f"Вхід по ринку ≈ <b>{p(s['entry'])}</b>\n"
             f"Стоп: <b>{p(s['sl'])}</b> ({risk:.1f} {unit})\n"
